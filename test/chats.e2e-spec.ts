@@ -1,7 +1,9 @@
 import { INestApplication } from '@nestjs/common';
 import * as fs from 'fs';
+import * as path from 'path';
 import { DataSource } from 'typeorm';
 import { ChatsService } from '../src/chats/chats.service';
+import { DATA_FILE_MAGIC } from '../src/common/crypto';
 import { ChatReadEntity } from '../src/entities/chat-read.entity';
 import { MessageEntity } from '../src/entities/message.entity';
 import {
@@ -15,6 +17,24 @@ import {
   RegisteredUser,
   TINY_PNG,
 } from './utils';
+
+function listFilesRecursive(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const result: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) result.push(...listFilesRecursive(full));
+    else result.push(full);
+  }
+  return result.sort();
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const binaryParser = (response: any, callback: (error: Error | null, body: Buffer) => void): void => {
+  const chunks: Buffer[] = [];
+  response.on('data', (chunk: Buffer) => chunks.push(chunk));
+  response.on('end', () => callback(null, Buffer.concat(chunks)));
+};
 
 describe('Chats & messages (e2e)', () => {
   let app: INestApplication;
@@ -286,10 +306,30 @@ describe('Chats & messages (e2e)', () => {
         { attachment: 'not-an-object' },
         { attachment: { url: '/static/missing-file-xyz.png', type: 'image', name: 'x.png' } },
         { attachment: { url: '/etc/passwd', type: 'file', name: 'passwd' } },
-        { attachment: { url: '/static/../secret.txt', type: 'file', name: 'secret.txt' } },
-        { attachment: { url: '/static/sub/file.png', type: 'image', name: 'file.png' } },
-        { attachment: { url: 'static/file.png', type: 'image', name: 'file.png' } },
-        { attachment: { url: '/static/..', type: 'image', name: 'x.png' } },
+        {
+          attachment: {
+            url: `/api/chats/${chatAB}/attachments/00000000-0000-4000-8000-000000000000.png`,
+            type: 'image',
+            name: 'missing.png',
+          },
+        },
+        {
+          attachment: {
+            url: `/api/chats/${chatAC}/attachments/00000000-0000-4000-8000-000000000000.png`,
+            type: 'image',
+            name: 'foreign.png',
+          },
+        },
+        {
+          attachment: {
+            url: `/api/chats/${chatAB}/attachments/../secret.txt`,
+            type: 'file',
+            name: 'secret.txt',
+          },
+        },
+        { attachment: { url: '/api/chats/friend-1/attachments/sub/file.png', type: 'image', name: 'file.png' } },
+        { attachment: { url: 'api/chats/friend-1/attachments/file.png', type: 'image', name: 'file.png' } },
+        { attachment: { url: '/api/chats/friend-1/attachments/..', type: 'image', name: 'x.png' } },
         { attachment: null, text: '   ' },
       ];
       for (const body of invalidBodies) {
@@ -352,6 +392,33 @@ describe('Chats & messages (e2e)', () => {
       expect(read.body.lastReadMessageId).toBe(maxRow.id);
       expect((await chatSummary(bob, chatAB)).unread).toBe(0);
     });
+
+    it('текст сообщений хранится в БД зашифрованным (AES-256-GCM), API возвращает открытый текст; legacy plaintext читается', async () => {
+      const repo = app.get(DataSource).getRepository(MessageEntity);
+      const secretText = 'Секретное сообщение: пароль от сейфа 42';
+      const sent = await http(app)
+        .post(`/api/chats/${chatAB}/messages`)
+        .set(bearer(alice.token))
+        .send({ text: secretText })
+        .expect(201);
+      expect(sent.body.message.text).toBe(secretText);
+
+      const row = await repo.findOne({ where: { id: sent.body.message.id } });
+      expect(row?.text.startsWith('enc:v1:')).toBe(true);
+      expect(row?.text).not.toContain('Секретное');
+      expect(row?.text).not.toContain('42');
+
+      const listed = await http(app).get(`/api/chats/${chatAB}/messages`).set(bearer(bob.token)).expect(200);
+      expect(listed.body.messages.find((m: any) => m.id === sent.body.message.id).text).toBe(secretText);
+      expect((await chatSummary(bob, chatAB)).lastMessage.text).toBe(secretText);
+
+      // Legacy-запись без префикса шифрования (как в старой БД) читается как обычный текст
+      const legacy = await repo.save(
+        repo.create({ chatId: chatAB, senderId: alice.id, text: 'старый открытый текст' }),
+      );
+      const res = await http(app).get(`/api/chats/${chatAB}/messages`).set(bearer(bob.token)).expect(200);
+      expect(res.body.messages.find((m: any) => m.id === legacy.id).text).toBe('старый открытый текст');
+    });
   });
 
   describe('Вложения', () => {
@@ -364,22 +431,51 @@ describe('Chats & messages (e2e)', () => {
         .set(bearer(user.token))
         .attach('file', buffer, { filename, contentType });
 
-    it('загружает изображение (201 Attachment), файл доступен по /static/, расширение в нижнем регистре', async () => {
+    it('загружает изображение (201 Attachment): файл шифруется на диске и доступен только участникам чата', async () => {
       const res = await uploadFile(alice, chatAB, TINY_PNG, 'photo.PNG', 'image/png').expect(201);
       const attachment = res.body.attachment;
       uploadedUrl = attachment.url;
       expect(attachment).toEqual({
-        url: expect.stringMatching(/^\/static\/[a-f0-9-]+\.png$/),
+        url: expect.stringMatching(
+          new RegExp(`^/api/chats/${chatAB}/attachments/[a-f0-9-]+\\.png$`),
+        ),
         type: 'image',
         name: 'photo.PNG',
         size: TINY_PNG.length,
       });
-      const filename = attachment.url.replace('/static/', '');
-      expect(fs.existsSync(`${process.env.UPLOAD_DIR}/${filename}`)).toBe(true);
+      const filename = attachment.url.split('/').pop() as string;
+      const onDisk = path.join(process.env.UPLOAD_DIR as string, 'chats', chatAB, filename);
+      expect(fs.existsSync(onDisk)).toBe(true);
 
-      const staticRes = await http(app).get(attachment.url).expect(200);
-      expect(staticRes.headers['content-type']).toMatch(/image\/png/);
-      expect(Number(staticRes.headers['content-length'])).toBe(TINY_PNG.length);
+      // На диске лежит шифротекст AES-256-GCM: MAGIC + IV + данные + TAG, без открытого PNG
+      const stored = fs.readFileSync(onDisk);
+      expect(stored.subarray(0, DATA_FILE_MAGIC.length).equals(DATA_FILE_MAGIC)).toBe(true);
+      expect(stored.length).toBe(TINY_PNG.length + 36);
+      expect(stored.subarray(36).equals(TINY_PNG)).toBe(false);
+
+      // Анонимный запрос → 401
+      await http(app).get(attachment.url).expect(401);
+      // Участник чата получает расшифрованный файл с правильным Content-Type
+      const fileRes = await http(app)
+        .get(attachment.url)
+        .set(bearer(bob.token))
+        .buffer(true)
+        .parse(binaryParser)
+        .expect(200);
+      expect(fileRes.headers['content-type']).toMatch(/image\/png/);
+      expect(Number(fileRes.headers['content-length'])).toBe(TINY_PNG.length);
+      expect(Buffer.compare(fileRes.body, TINY_PNG)).toBe(0);
+      // Посторонний пользователь → 403
+      await http(app).get(attachment.url).set(bearer(carol.token)).expect(403);
+      // Публичная /static не отдаёт вложения чатов (ни по старому пути, ни через /static/chats/...)
+      await http(app).get(`/static/chats/${chatAB}/${filename}`).expect(404);
+      await http(app).get(`/static/${filename}`).expect(404);
+      // Нельзя прикрепить вложение из другого чата
+      await http(app)
+        .post(`/api/chats/${chatAC}/messages`)
+        .set(bearer(alice.token))
+        .send({ attachment: { url: uploadedUrl, type: 'image', name: 'photo.PNG' } })
+        .expect(400);
     });
 
     it('отправляет сообщение с вложением (текст может быть пустым)', async () => {
@@ -514,12 +610,16 @@ describe('Chats & messages (e2e)', () => {
       for (const [filename, contentType, expectedExt] of cases) {
         const res = await uploadFile(alice, chatAB, Buffer.from('payload'), filename, contentType).expect(201);
         const attachment = res.body.attachment;
-        expect(attachment.url).toMatch(new RegExp(`^/static/[a-f0-9-]+\\.${expectedExt}$`));
+        expect(attachment.url).toMatch(
+          new RegExp(`^/api/chats/${chatAB}/attachments/[a-f0-9-]+\\.${expectedExt}$`),
+        );
         expect(attachment.name).toBe(filename); // отображаемое имя не меняется, на диске — безопасное расширение
-        const onDisk = attachment.url.replace('/static/', '');
-        expect(fs.existsSync(`${process.env.UPLOAD_DIR}/${onDisk}`)).toBe(true);
+        const onDisk = attachment.url.split('/').pop() as string;
+        expect(fs.existsSync(path.join(process.env.UPLOAD_DIR as string, 'chats', chatAB, onDisk))).toBe(true);
       }
-      const files = fs.readdirSync(process.env.UPLOAD_DIR as string).map((name) => name.toLowerCase());
+      const files = fs
+        .readdirSync(path.join(process.env.UPLOAD_DIR as string, 'chats', chatAB))
+        .map((name) => name.toLowerCase());
       for (const forbidden of ['.shtml', '.svgz', '.xsl', '.html', '.htm', '.svg', '.js', '.mjs', '.phtml', '.xhtml']) {
         expect(files.some((name) => name.endsWith(forbidden))).toBe(false);
       }
@@ -598,7 +698,7 @@ describe('Chats & messages (e2e)', () => {
     });
 
     it('битый multipart → 400 (не 500), частично записанные файлы удаляются', async () => {
-      const before = fs.readdirSync(process.env.UPLOAD_DIR as string).sort();
+      const before = listFilesRecursive(process.env.UPLOAD_DIR as string);
       const garbage = await http(app)
         .post(`/api/chats/${chatAB}/attachment`)
         .set(bearer(alice.token))
@@ -625,21 +725,21 @@ describe('Chats & messages (e2e)', () => {
       // частично записанный файл удаляется асинхронно (на Windows — после закрытия потока)
       const started = Date.now();
       while (Date.now() - started < 1500) {
-        if (JSON.stringify(fs.readdirSync(process.env.UPLOAD_DIR as string).sort()) === JSON.stringify(before)) {
+        if (JSON.stringify(listFilesRecursive(process.env.UPLOAD_DIR as string)) === JSON.stringify(before)) {
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      expect(fs.readdirSync(process.env.UPLOAD_DIR as string).sort()).toEqual(before);
+      expect(listFilesRecursive(process.env.UPLOAD_DIR as string)).toEqual(before);
     });
 
     it('проверяет доступ до сохранения файла: чужая комната → 403 и файл не создаётся', async () => {
-      const before = fs.readdirSync(process.env.UPLOAD_DIR as string).length;
+      const before = listFilesRecursive(process.env.UPLOAD_DIR as string).length;
       await uploadFile(carol, eventChat, TINY_PNG, 'photo.png', 'image/png').expect(403);
       await uploadFile(dave, chatAB, TINY_PNG, 'photo.png', 'image/png').expect(403);
       await uploadFile(alice, pendingChat, TINY_PNG, 'photo.png', 'image/png').expect(403);
       await uploadFile(alice, 'friend-999999', TINY_PNG, 'photo.png', 'image/png').expect(404);
-      const after = fs.readdirSync(process.env.UPLOAD_DIR as string).length;
+      const after = listFilesRecursive(process.env.UPLOAD_DIR as string).length;
       expect(after).toBe(before);
 
       // участник события может загрузить вложение в комнату события

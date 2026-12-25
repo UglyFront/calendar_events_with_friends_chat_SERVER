@@ -3,6 +3,12 @@ import {
   DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
   DEFAULT_WS_HEARTBEAT_TIMEOUT_MS,
 } from '../common/constants';
+import {
+  assertProductionDataEncryptionKey,
+  DATA_ENCRYPTION_KEY_ENV,
+  devDataEncryptionKey,
+  parseDataEncryptionKey,
+} from '../common/crypto';
 
 /**
  * Валидация и нормализация переменных окружения на старте приложения.
@@ -87,6 +93,22 @@ export function validateEnv(raw: Record<string, unknown>): Record<string, string
     // Без публично известного dev-секрета: генерируем случайный на этот запуск
     env.JWT_SECRET = randomBytes(32).toString('hex');
     env.JWT_SECRET_GENERATED = 'true';
+  }
+
+  // Ключ шифрования переписки и вложений (AES-256-GCM).
+  // production: обязателен сильный ключ; development/test без ключа — детерминированный dev-ключ.
+  const dataKeyRaw = String(env.DATA_ENCRYPTION_KEY ?? '').trim();
+  if (nodeEnv === 'production') {
+    assertProductionDataEncryptionKey(dataKeyRaw);
+    env.DATA_ENCRYPTION_KEY = dataKeyRaw;
+    env.DATA_ENCRYPTION_KEY_GENERATED = 'false';
+  } else if (dataKeyRaw) {
+    parseDataEncryptionKey(dataKeyRaw);
+    env.DATA_ENCRYPTION_KEY = dataKeyRaw;
+    env.DATA_ENCRYPTION_KEY_GENERATED = 'false';
+  } else {
+    env[DATA_ENCRYPTION_KEY_ENV] = devDataEncryptionKey().toString('hex');
+    env.DATA_ENCRYPTION_KEY_GENERATED = 'true';
   }
 
   const expiresInRaw = String(env.JWT_EXPIRES_IN ?? '').trim();

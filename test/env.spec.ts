@@ -14,6 +14,7 @@ import { isValidCalendarDate } from '../src/common/validators/is-calendar-date.v
 import { validateEnv } from '../src/config/env.validation';
 
 const STRONG_PROD_SECRET = 'a-very-long-production-secret-key-123';
+const STRONG_DATA_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
 describe('validateEnv', () => {
   it('подставляет значения по умолчанию в development', () => {
@@ -35,6 +36,8 @@ describe('validateEnv', () => {
     expect(env.THROTTLE_LIMIT).toBe('20');
     expect(env.WS_HEARTBEAT_INTERVAL_MS).toBe('30000');
     expect(env.WS_HEARTBEAT_TIMEOUT_MS).toBe('10000');
+    expect(env.DATA_ENCRYPTION_KEY).toMatch(/^[0-9a-f]{64}$/);
+    expect(env.DATA_ENCRYPTION_KEY_GENERATED).toBe('true');
   });
 
   it('без JWT_SECRET в не-production генерирует случайный секрет на запуск (не публичный dev-secret)', () => {
@@ -70,13 +73,52 @@ describe('validateEnv', () => {
   });
 
   it('в production принимает длинный не-default секрет', () => {
-    const env = validateEnv({ NODE_ENV: 'production', JWT_SECRET: STRONG_PROD_SECRET });
+    const env = validateEnv({
+      NODE_ENV: 'production',
+      JWT_SECRET: STRONG_PROD_SECRET,
+      DATA_ENCRYPTION_KEY: STRONG_DATA_KEY,
+    });
     expect(env.JWT_SECRET).toBe(STRONG_PROD_SECRET);
     expect(env.JWT_SECRET_GENERATED).toBe('false');
+    expect(env.DATA_ENCRYPTION_KEY).toBe(STRONG_DATA_KEY);
+    expect(env.DATA_ENCRYPTION_KEY_GENERATED).toBe('false');
+  });
+
+  it('в production требует сильный DATA_ENCRYPTION_KEY (шифрование переписки)', () => {
+    expect(() =>
+      validateEnv({ NODE_ENV: 'production', JWT_SECRET: STRONG_PROD_SECRET }),
+    ).toThrow(/DATA_ENCRYPTION_KEY/);
+    for (const weak of ['', 'short', 'a'.repeat(64), '0'.repeat(64), 'x'.repeat(63)]) {
+      expect(() =>
+        validateEnv({
+          NODE_ENV: 'production',
+          JWT_SECRET: STRONG_PROD_SECRET,
+          DATA_ENCRYPTION_KEY: weak,
+        }),
+      ).toThrow(/DATA_ENCRYPTION_KEY/);
+    }
+    // base64 32 байта и произвольная строка ≥ 32 символов допустимы
+    const base64Key = Buffer.from(STRONG_DATA_KEY, 'hex').toString('base64');
+    expect(
+      validateEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: STRONG_PROD_SECRET,
+        DATA_ENCRYPTION_KEY: base64Key,
+      }).DATA_ENCRYPTION_KEY,
+    ).toBe(base64Key);
+    expect(() =>
+      validateEnv({ DATA_ENCRYPTION_KEY: 'too-short' }),
+    ).toThrow(/DATA_ENCRYPTION_KEY/);
   });
 
   it('NODE_ENV нормализуется к нижнему регистру', () => {
-    expect(validateEnv({ NODE_ENV: 'Production', JWT_SECRET: STRONG_PROD_SECRET }).NODE_ENV).toBe('production');
+    expect(
+      validateEnv({
+        NODE_ENV: 'Production',
+        JWT_SECRET: STRONG_PROD_SECRET,
+        DATA_ENCRYPTION_KEY: STRONG_DATA_KEY,
+      }).NODE_ENV,
+    ).toBe('production');
     expect(() => validateEnv({ NODE_ENV: 'PRODUCTION' })).toThrow(/JWT_SECRET/);
     expect(validateEnv({ NODE_ENV: 'DEVELOPMENT' }).NODE_ENV).toBe('development');
     expect(validateEnv({ NODE_ENV: '  Test  ' }).NODE_ENV).toBe('test');

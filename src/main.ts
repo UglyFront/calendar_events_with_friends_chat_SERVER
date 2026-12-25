@@ -23,6 +23,12 @@ async function bootstrap(): Promise<void> {
         'Токены станут недействительны после перезапуска — задайте JWT_SECRET в .env.',
     );
   }
+  if (config.get<string>('DATA_ENCRYPTION_KEY_GENERATED') === 'true') {
+    logger.warn(
+      'DATA_ENCRYPTION_KEY не задан: используется dev-ключ шифрования переписки. ' +
+        'Для production задайте сильный DATA_ENCRYPTION_KEY (64 hex-символа) в .env.',
+    );
+  }
 
   await app.listen(port);
   // WS-сервер на /ws создаётся по событию 'listening' (configureApp); init идемпотентен.

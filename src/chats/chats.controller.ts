@@ -6,10 +6,13 @@ import {
   HttpStatus,
   Param,
   Post,
+  Query,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import {
@@ -19,9 +22,9 @@ import {
   MessageView,
 } from '../common/types';
 import {
+  chatAttachmentUrl,
   fileTypeFromMime,
   sanitizeAttachmentName,
-  STATIC_URL_PREFIX,
 } from '../common/uploads';
 import { ChatAttachmentUploadInterceptor } from './chat-attachment-upload.interceptor';
 import { ChatsService } from './chats.service';
@@ -61,16 +64,37 @@ export class ChatsController {
     @UploadedFile() file?: Express.Multer.File,
   ): Promise<{ attachment: AttachmentView }> {
     // Доступ уже проверен интерцептором до сохранения файла; повторная проверка — на случай прямого вызова.
-    await this.chatsService.assertAccess(chatId, user.id);
+    const access = await this.chatsService.assertAccess(chatId, user.id);
     if (!file) throw new BadRequestException('Файл не загружен');
     return {
       attachment: {
-        url: `${STATIC_URL_PREFIX}${file.filename}`,
+        url: chatAttachmentUrl(access.chatId, file.filename),
         type: fileTypeFromMime(file.mimetype),
         // декодируем кириллицу (busboy отдаёт latin1), убираем управляющие символы и ограничиваем 255 символами
         name: sanitizeAttachmentName(file.originalname, file.mimetype),
         size: file.size,
       },
     };
+  }
+
+  /**
+   * Отдаёт расшифрованное вложение чата только участникам комнаты.
+   * Файлы на диске зашифрованы AES-256-GCM; анонимный запрос → 401 (guard), чужая комната → 403.
+   */
+  @Get(':chatId/attachments/:filename')
+  async getAttachment(
+    @CurrentUser() user: AuthUser,
+    @Param('chatId') chatId: string,
+    @Param('filename') filename: string,
+    @Query('kind') kind: string | undefined,
+    @Res() res: Response,
+  ): Promise<void> {
+    const file = await this.chatsService.getAttachment(user.id, chatId, filename, kind);
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Length', String(file.data.length));
+    res.setHeader('Content-Disposition', `inline; filename="${file.filename}"`);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.end(file.data);
   }
 }

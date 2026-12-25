@@ -4,16 +4,119 @@ import {
   HttpException,
   PayloadTooLargeException,
 } from '@nestjs/common';
-import { randomUUID } from 'crypto';
+import { randomUUID, createCipheriv, randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import multer from 'multer';
+import { DATA_FILE_MAGIC, DATA_FILE_OVERHEAD, DATA_IV_LENGTH } from './crypto';
 import { FileType } from './types';
 
 export const STATIC_URL_PREFIX = '/static/';
 export const AVATAR_MAX_SIZE = 5 * 1024 * 1024;
 export const ATTACHMENT_MAX_SIZE = 20 * 1024 * 1024;
 export const MAX_ATTACHMENT_NAME_LENGTH = 255;
+
+/** Вложения чатов хранятся в UPLOAD_DIR/chats/<chatId>/<uuid>.<ext> (зашифрованы, не отдаются через /static). */
+export const CHAT_ATTACHMENTS_SUBDIR = 'chats';
+export const ATTACHMENT_URL_PREFIX = '/api/chats/';
+const CHAT_ID_PATTERN = /^(?:friend|event)-\d+$/;
+const ATTACHMENT_FILENAME_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,10}$/i;
+/** Полный URL вложения в сообщении: /api/chats/<chatId>/attachments/<uuid>.<ext>. */
+export const ATTACHMENT_URL_PATTERN =
+  /^\/api\/chats\/((?:friend|event)-\d+)\/attachments\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,10})$/i;
+
+export function isValidChatId(chatId: unknown): chatId is string {
+  return typeof chatId === 'string' && CHAT_ID_PATTERN.test(chatId);
+}
+
+export function isValidAttachmentFilename(filename: unknown): filename is string {
+  return typeof filename === 'string' && ATTACHMENT_FILENAME_PATTERN.test(filename);
+}
+
+export function chatAttachmentUrl(chatId: string, filename: string): string {
+  return `${ATTACHMENT_URL_PREFIX}${chatId}/attachments/${filename}`;
+}
+
+/** Абсолютный путь каталога вложений конкретного чата (chatId уже нормализован). */
+export function chatAttachmentDir(uploadDir: string, chatId: unknown): string {
+  if (!isValidChatId(chatId)) throw new Error('Некорректный идентификатор чата');
+  return path.join(uploadDir, CHAT_ATTACHMENTS_SUBDIR, chatId);
+}
+
+/** Безопасный путь к файлу вложения чата; null при невалидном chatId/имени файла. */
+export function chatAttachmentPath(
+  uploadDir: string,
+  chatId: unknown,
+  filename: unknown,
+): string | null {
+  if (!isValidChatId(chatId) || !isValidAttachmentFilename(filename)) return null;
+  const dir = path.resolve(uploadDir, CHAT_ATTACHMENTS_SUBDIR, chatId);
+  const full = path.resolve(dir, filename);
+  const relative = path.relative(dir, full);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative) || relative.includes(path.sep)) {
+    return null;
+  }
+  return full;
+}
+
+const EXTENSION_CONTENT_TYPES: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  avi: 'video/x-msvideo',
+  mkv: 'video/x-matroska',
+  mpeg: 'video/mpeg',
+  mpg: 'video/mpeg',
+  m4v: 'video/x-m4v',
+  '3gp': 'video/3gpp',
+  ogv: 'video/ogg',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  opus: 'audio/opus',
+  flac: 'audio/flac',
+  weba: 'audio/webm',
+  mid: 'audio/midi',
+  midi: 'audio/midi',
+  pdf: 'application/pdf',
+  txt: 'text/plain; charset=utf-8',
+  zip: 'application/zip',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  rtf: 'application/rtf',
+  bin: 'application/octet-stream',
+};
+
+/**
+ * Content-Type для отдаваемого вложения по расширению (расширение всегда выведено из mime).
+ * Для неоднозначных .webm/.ogg/.oga учитывает подсказку kind из сообщения (audio/video).
+ */
+export function attachmentContentType(filename: string, kind?: unknown): string {
+  const ext = filename.slice(filename.lastIndexOf('.') + 1).toLowerCase();
+  if (ext === 'webm') return kind === 'audio' ? 'audio/webm' : 'video/webm';
+  if (ext === 'ogg' || ext === 'oga') return kind === 'video' ? 'video/ogg' : 'audio/ogg';
+  return EXTENSION_CONTENT_TYPES[ext] ?? 'application/octet-stream';
+}
+
+/** Разрешено ли имя файла в корне /static (только аватары <uuid>.<ext>; вложенным путям — нет). */
+export function isAllowedStaticFilename(filename: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{1,10}$/i.test(
+    filename,
+  );
+}
 
 export const ALLOWED_AVATAR_MIMES: readonly string[] = [
   'image/jpeg',
@@ -262,48 +365,72 @@ function ensureDirSync(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
 
+interface TrackedStorageOptions {
+  /** Если задан — файл пишется на диск зашифрованным (AES-256-GCM) потоково. */
+  encryptionKey?: Buffer;
+  /** Каталог назначения на основе запроса (для вложений чата — UPLOAD_DIR/chats/<chatId>). */
+  resolveDir?: (req: unknown) => string;
+}
+
 /**
  * Собственное дисковое хранилище для multer (вместо diskStorage): имя файла — randomUUID +
- * расширение из mime, а поток записи отслеживается, чтобы при битом multipart уничтожить его
- * и удалить частично записанный файл.
+ * расширение из mime, поток записи отслеживается (при битом multipart файл удаляется),
+ * а для вложений чата запись сразу шифруется AES-256-GCM без промежуточного открытого файла.
  */
-function createTrackedDiskStorage(uploadDir: string): multer.StorageEngine {
+function createTrackedDiskStorage(
+  defaultDir: string,
+  options: TrackedStorageOptions = {},
+): multer.StorageEngine {
+  const { encryptionKey, resolveDir } = options;
   return {
     _handleFile(
       req: unknown,
       file: Express.Multer.File,
       callback: (error?: unknown, info?: Partial<Express.Multer.File>) => void,
     ): void {
+      let targetDir: string;
       try {
-        ensureDirSync(uploadDir);
+        targetDir = resolveDir ? resolveDir(req) : defaultDir;
+        ensureDirSync(targetDir);
       } catch (error) {
         callback(error);
         return;
       }
       const name = `${randomUUID()}.${extensionForMime(file.mimetype)}`;
-      const finalPath = path.join(uploadDir, name);
-      const tracker: TrackedUpload = { dir: uploadDir, name, path: finalPath };
+      const finalPath = path.join(targetDir, name);
+      const tracker: TrackedUpload = { dir: targetDir, name, path: finalPath };
       getTrackedFiles(req).push(tracker);
 
       const outStream = fs.createWriteStream(finalPath);
       tracker.stream = outStream;
       let completed = false;
 
-      outStream.on('error', (error) => {
+      const fail = (error: unknown): void => {
         if (completed) return;
         completed = true;
+        try {
+          outStream.destroy();
+        } catch {
+          /* ignore */
+        }
         callback(error);
-      });
+      };
+
+      outStream.on('error', fail);
       outStream.on('finish', () => {
         if (completed) return;
         completed = true;
+        const size = encryptionKey
+          ? Math.max(0, outStream.bytesWritten - DATA_FILE_OVERHEAD)
+          : outStream.bytesWritten;
         callback(null, {
-          destination: uploadDir,
+          destination: targetDir,
           filename: name,
           path: finalPath,
-          size: outStream.bytesWritten,
+          size,
         });
       });
+
       // Битый multipart: поток файла оборвался с ошибкой/абортом — закрываем запись, файл удалит cleanup
       const abortWrite = (): void => {
         if (completed) return;
@@ -315,7 +442,26 @@ function createTrackedDiskStorage(uploadDir: string): multer.StorageEngine {
       };
       file.stream.on('error', abortWrite);
       file.stream.on('aborted', abortWrite);
-      file.stream.pipe(outStream);
+
+      if (encryptionKey) {
+        const iv = randomBytes(DATA_IV_LENGTH);
+        const cipher = createCipheriv('aes-256-gcm', encryptionKey, iv);
+        outStream.write(Buffer.concat([DATA_FILE_MAGIC, iv]));
+        cipher.on('data', (chunk: Buffer) => {
+          if (completed) return;
+          if (!outStream.write(chunk)) {
+            cipher.pause();
+            outStream.once('drain', () => cipher.resume());
+          }
+        });
+        cipher.on('error', fail);
+        cipher.on('end', () => {
+          if (!completed) outStream.end(cipher.getAuthTag());
+        });
+        file.stream.pipe(cipher);
+      } else {
+        file.stream.pipe(outStream);
+      }
     },
     _removeFile(
       _req: unknown,
@@ -333,33 +479,48 @@ function createTrackedDiskStorage(uploadDir: string): multer.StorageEngine {
 }
 
 function buildMulterOptions(
-  uploadDir: string,
+  storage: multer.StorageEngine,
   maxSize: number,
   fileFilter: multer.Options['fileFilter'],
 ): multer.Options {
   return {
-    storage: createTrackedDiskStorage(uploadDir),
+    storage,
     limits: { fileSize: maxSize, files: 1 },
     fileFilter,
   };
 }
 
-/** Настройки multer для аватара: поле avatar, только изображения, ≤ 5 МБ. */
+/** Настройки multer для аватара: поле avatar, только изображения, ≤ 5 МБ (открытая статика /static). */
 export function buildAvatarMulterOptions(uploadDir: string): multer.Options {
-  return buildMulterOptions(uploadDir, AVATAR_MAX_SIZE, (_req, file, callback) => {
-    if (!isAllowedAvatarMime(file.mimetype)) {
-      callback(
-        new BadRequestException('Недопустимый тип файла. Разрешены только изображения JPEG, PNG, WebP и GIF'),
-      );
-      return;
-    }
-    callback(null, true);
-  });
+  return buildMulterOptions(
+    createTrackedDiskStorage(uploadDir),
+    AVATAR_MAX_SIZE,
+    (_req, file, callback) => {
+      if (!isAllowedAvatarMime(file.mimetype)) {
+        callback(
+          new BadRequestException('Недопустимый тип файла. Разрешены только изображения JPEG, PNG, WebP и GIF'),
+        );
+        return;
+      }
+      callback(null, true);
+    },
+  );
 }
 
-/** Настройки multer для вложений чата: поле file, ≤ 20 МБ. */
-export function buildAttachmentMulterOptions(uploadDir: string): multer.Options {
-  return buildMulterOptions(uploadDir, ATTACHMENT_MAX_SIZE, (_req, file, callback) => {
+/**
+ * Настройки multer для вложений чата: поле file, ≤ 20 МБ, шифрование на диске.
+ * Каталог — UPLOAD_DIR/chats/<chatId>; req.povodChatId выставляет ChatAttachmentUploadInterceptor
+ * после проверки доступа (до чтения файла).
+ */
+export function buildAttachmentMulterOptions(uploadDir: string, encryptionKey: Buffer): multer.Options {
+  const storage = createTrackedDiskStorage(uploadDir, {
+    encryptionKey,
+    resolveDir: (req) => {
+      const chatId = (req as Record<string, unknown>).povodChatId;
+      return chatAttachmentDir(uploadDir, chatId);
+    },
+  });
+  return buildMulterOptions(storage, ATTACHMENT_MAX_SIZE, (_req, file, callback) => {
     if (!isAllowedAttachmentMime(file.mimetype)) {
       callback(new BadRequestException('Недопустимый тип файла'));
       return;

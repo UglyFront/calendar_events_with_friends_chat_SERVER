@@ -1,9 +1,11 @@
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { NextFunction, Request, Response } from 'express';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Server as HttpServer } from 'http';
 import helmet from 'helmet';
 import { ensureDir, resolveUploadDir } from './common/paths';
+import { isAllowedStaticFilename } from './common/uploads';
 import { RealtimeService } from './realtime/realtime.service';
 
 /**
@@ -36,6 +38,27 @@ export function configureApp(app: NestExpressApplication): void {
     credentials: true,
   });
 
+  // /static отдаёт только аватары (плоские имена <uuid>.<ext>); вложенные пути
+  // (в т.ч. /static/chats/...) запрещены — вложения чатов читаются только через
+  // авторизованный GET /api/chats/:chatId/attachments/:filename.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const requestPath = req.path || '';
+    if (requestPath.startsWith('/static/')) {
+      const rest = requestPath.slice('/static/'.length);
+      if (
+        !rest ||
+        rest.includes('/') ||
+        rest.includes('\\') ||
+        rest.includes('..') ||
+        rest.includes('%') ||
+        !isAllowedStaticFilename(rest)
+      ) {
+        res.status(404).end();
+        return;
+      }
+    }
+    next();
+  });
   app.useStaticAssets(uploadsDir, { prefix: '/static/' });
   app.setGlobalPrefix('api');
   app.useGlobalPipes(

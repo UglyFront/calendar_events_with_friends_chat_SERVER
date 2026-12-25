@@ -1,12 +1,22 @@
 import {
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
+import * as fs from 'fs';
 import { In, Repository } from 'typeorm';
 import { MAX_INT32 } from '../common/constants';
+import { decryptBuffer, decryptText, parseDataEncryptionKey } from '../common/crypto';
 import { toIso, toMessageView, toUserPublic } from '../common/mappers';
+import { resolveUploadDir } from '../common/paths';
+import {
+  attachmentContentType,
+  chatAttachmentPath,
+  isValidAttachmentFilename,
+} from '../common/uploads';
 import {
   ChatSummaryView,
   ChatType,
@@ -33,12 +43,20 @@ export interface ChatAccess {
   event?: EventEntity;
 }
 
+export interface ChatAttachmentFile {
+  data: Buffer;
+  contentType: string;
+  filename: string;
+}
+
 /**
  * Владелец логики комнат чатов: разбор chatId вида 'friend-<id>' | 'event-<id>',
  * проверка доступа, список чатов, непрочитанные, отметка о прочтении и история сообщений.
  */
 @Injectable()
 export class ChatsService {
+  private readonly dataKey: Buffer;
+
   constructor(
     @InjectRepository(FriendshipEntity) private readonly friendships: Repository<FriendshipEntity>,
     @InjectRepository(EventEntity) private readonly events: Repository<EventEntity>,
@@ -46,7 +64,56 @@ export class ChatsService {
     private readonly participants: Repository<EventParticipantEntity>,
     @InjectRepository(MessageEntity) private readonly messages: Repository<MessageEntity>,
     @InjectRepository(ChatReadEntity) private readonly reads: Repository<ChatReadEntity>,
-  ) {}
+    private readonly config: ConfigService,
+  ) {
+    this.dataKey = parseDataEncryptionKey(config.get<string>('DATA_ENCRYPTION_KEY', ''));
+  }
+
+  /** Расшифровывает текст сообщения из БД (legacy plaintext возвращается как есть). */
+  private decrypt(value: string): string {
+    return decryptText(value, this.dataKey);
+  }
+
+  /**
+   * Читает и расшифровывает вложение чата. Доступ проверяется по членству в комнате:
+   * не-участник получает 403, анонимный запрос отсекается guard'ом (401).
+   */
+  async getAttachment(
+    userId: number,
+    chatId: string,
+    filename: string,
+    kind?: string,
+  ): Promise<ChatAttachmentFile> {
+    const access = await this.assertAccess(chatId, userId);
+    if (!isValidAttachmentFilename(filename)) {
+      throw new NotFoundException('Файл не найден');
+    }
+    const uploadDir = resolveUploadDir(this.config);
+    const fullPath = chatAttachmentPath(uploadDir, access.chatId, filename);
+    if (!fullPath) throw new NotFoundException('Файл не найден');
+
+    let stored: Buffer;
+    try {
+      stored = await fs.promises.readFile(fullPath);
+    } catch {
+      throw new NotFoundException('Файл не найден');
+    }
+
+    let data: Buffer;
+    try {
+      data = decryptBuffer(stored, this.dataKey);
+    } catch {
+      throw new InternalServerErrorException(
+        'Не удалось расшифровать файл: неверный ключ или повреждённые данные',
+      );
+    }
+
+    return {
+      data,
+      contentType: attachmentContentType(filename, kind?.toLowerCase()),
+      filename,
+    };
+  }
 
   /** Разбирает chatId; некорректный формат или id вне int32 → 404. */
   parseChatId(chatId: unknown): { type: ChatType; id: number } {
@@ -187,7 +254,7 @@ export class ChatsService {
 
     const lastMessageByChat = new Map<string, MessageView>();
     for (const message of lastMessages) {
-      lastMessageByChat.set(message.chatId, toMessageView(message));
+      lastMessageByChat.set(message.chatId, toMessageView(message, undefined, (value) => this.decrypt(value)));
     }
     const unreadByChat = new Map<string, number>();
     for (const row of unreadRows) unreadByChat.set(row.chatId, Number(row.cnt) || 0);
@@ -289,6 +356,6 @@ export class ChatsService {
       order: { id: 'DESC' },
       take: MAX_MESSAGES_RETURNED,
     });
-    return rows.reverse().map((message) => toMessageView(message));
+    return rows.reverse().map((message) => toMessageView(message, undefined, (value) => this.decrypt(value)));
   }
 }

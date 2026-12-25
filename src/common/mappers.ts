@@ -91,13 +91,18 @@ export function toEventView(event: EventEntity, meId: number): EventView {
   };
 }
 
-export function toMessageView(message: MessageEntity, sender?: UserEntity): MessageView {
+export function toMessageView(
+  message: MessageEntity,
+  sender?: UserEntity,
+  decrypt?: (value: string) => string,
+): MessageView {
   const user = sender ?? message.sender;
+  const rawText = message.text || '';
   return {
     id: Number(message.id),
     chatId: message.chatId,
     senderId: Number(message.senderId),
-    text: message.text || '',
+    text: rawText && decrypt ? decrypt(rawText) : rawText,
     fileUrl: message.fileUrl || '',
     fileType: (message.fileType || '') as MessageView['fileType'],
     fileName: message.fileName || '',

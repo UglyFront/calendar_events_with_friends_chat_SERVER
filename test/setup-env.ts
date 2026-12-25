@@ -16,6 +16,7 @@ process.env.DB_PATH = ':memory:';
 process.env.DB_SYNCHRONIZE = 'true';
 process.env.JWT_SECRET = 'test-secret';
 process.env.JWT_EXPIRES_IN = '1h';
+process.env.DATA_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 process.env.UPLOAD_DIR = uploadDir;
 process.env.CLIENT_ORIGIN = 'http://localhost:5173';
 process.env.THROTTLE_TTL = '60000';

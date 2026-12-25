@@ -9,10 +9,11 @@ import {
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
+import { ATTACHMENT_URL_PATTERN } from '../../common/uploads';
 import { FILE_TYPES, FileType } from '../../common/types';
 import { NoNul } from '../../common/validators/no-nul.validator';
 
-export const ATTACHMENT_URL_PATTERN = /^\/static\/([A-Za-z0-9._-]+)$/;
+export { ATTACHMENT_URL_PATTERN };
 export const MAX_MESSAGE_TEXT_LENGTH = 4000;
 export const MAX_ATTACHMENT_NAME_LENGTH = 255;
 
