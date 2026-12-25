@@ -1,39 +1,49 @@
 import { Module } from '@nestjs/common';
-import { AppController } from './app.controller';
-import { AppService } from './app.service';
-import { UserModule } from './userModule/user.module';
-import { TypeOrmModule } from "@nestjs/typeorm";
-import { UserEntity } from './entity/user.entity';
-import { FriendsEntity } from './entity/friends.entity';
-import { FriendsModule } from './friendsModule/friends.module';
-import { ScheduleModule } from '@nestjs/schedule';
-import { ServeStaticModule } from '@nestjs/serve-static';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { AuthModule } from './auth/auth.module';
 import { ChatsModule } from './chats/chats.module';
-import * as path from "path"
-import { ChatsUserEntity } from './entity/chats.entity';
-import { EventModule } from './event/event.module';
-import { EventEntity } from './entity/event.entity';
-import { InviteEventEntity } from './entity/inviteEvent.entity';
-import { ChatEventEntity } from './entity/chatsEvent.entity';
-import { WSServer } from './ws/ws';
-import { MessageModule } from './message/message.module';
-import { MessageEntity } from './entity/message.entity';
-
+import { validateEnv } from './config/env.validation';
+import { createTypeOrmOptions } from './config/typeorm.config';
+import { EventsModule } from './events/events.module';
+import { FriendsModule } from './friends/friends.module';
+import { HealthController } from './health/health.controller';
+import { MessagesModule } from './messages/messages.module';
+import { RealtimeModule } from './realtime/realtime.module';
+import { UsersModule } from './users/users.module';
 
 @Module({
-  imports: [WSServer, ScheduleModule.forRoot(), ServeStaticModule.forRoot({
-    rootPath: path.resolve(__dirname, "..", 'static'),
-  }) ,UserModule, FriendsModule, TypeOrmModule.forRoot({
-    type: 'postgres',
-    port: 5432,
-    username: 'postgres',
-    password: '109109109',
-    database: 'calendar',
-    synchronize: true,
-    host: "localhost",
-    entities: [UserEntity, MessageEntity, FriendsEntity, ChatsUserEntity, EventEntity, InviteEventEntity, ChatEventEntity]
-   }), ChatsModule, EventModule, MessageModule],
-  controllers: [AppController],
-  providers: [AppService],
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,
+      envFilePath: ['.env'],
+      validate: validateEnv,
+    }),
+    ThrottlerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({
+        throttlers: [
+          {
+            name: 'default',
+            ttl: Number(config.get<string>('THROTTLE_TTL', '60000')),
+            limit: Number(config.get<string>('THROTTLE_LIMIT', '20')),
+          },
+        ],
+      }),
+    }),
+    TypeOrmModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: createTypeOrmOptions,
+    }),
+    AuthModule,
+    UsersModule,
+    FriendsModule,
+    EventsModule,
+    ChatsModule,
+    MessagesModule,
+    RealtimeModule,
+  ],
+  controllers: [HealthController],
 })
 export class AppModule {}
